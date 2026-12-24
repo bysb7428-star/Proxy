@@ -127,11 +127,27 @@ CREATE TABLE IF NOT EXISTS admin_sessions(hash TEXT PRIMARY KEY, expires REAL);
                 return state
         return None
 
-    def save_remote_state(self, account_id, state):
+    def local_conversation_state(self, account_id, cid):
+        rows = self.rows(
+            "SELECT state FROM conversations WHERE account_id=? AND (id=? OR explicit_id=?) ORDER BY updated DESC LIMIT 1",
+            (account_id, cid, cid),
+        )
+        return self.unseal(rows[0]["state"]) if rows else None
+
+    def save_remote_state(self, account_id, state, alias=None):
+        remote_ids = []
         if state.get("conversation_id"):
+            remote_ids.append(state["conversation_id"])
+        if alias and alias not in remote_ids:
+            remote_ids.append(alias)
+        if not remote_ids:
+            return
+        sealed = self.seal(state)
+        now = time.time()
+        for remote_id in remote_ids:
             self.run(
                 "INSERT INTO remote_chats VALUES(?,?,?,?) ON CONFLICT(account_id,remote_id) DO UPDATE SET state=excluded.state,updated=excluded.updated",
-                (account_id, state["conversation_id"], self.seal(state), time.time()),
+                (account_id, remote_id, sealed, now),
             )
 
     def add_account(

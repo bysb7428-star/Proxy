@@ -326,14 +326,15 @@ class Engine:
                 )
                 state = self.store.unseal(fresh[0]["state"]) if fresh else {}
             else:
-                state = (
-                    (
-                        self.store.remote_state(account["id"], fixed)
-                        or await self.providers.conversation(account, fixed)
-                    )
-                    if fixed
-                    else {}
-                )
+                state = {}
+                if fixed:
+                    state = self.store.remote_state(account["id"], fixed)
+                    if not state:
+                        state = self.store.local_conversation_state(
+                            account["id"], fixed
+                        )
+                    if not state:
+                        state = await self.providers.conversation(account, fixed)
             if fixed and account["provider"] in (
                 "gemini",
                 "deepseek",
@@ -497,7 +498,7 @@ class Engine:
                     "giga",
                     "deepai",
                 ):
-                    self.store.save_remote_state(account["id"], state)
+                    self.store.save_remote_state(account["id"], state, alias=fixed)
                 self.store.run(
                     "INSERT INTO conversations VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET history_hash=excluded.history_hash,state=excluded.state,updated=excluded.updated",
                     (

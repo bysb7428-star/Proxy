@@ -247,7 +247,16 @@ class GuestProtocols:
         return {"items": []}
 
     async def conversation(self, account, cid):
-        # المحادثة الثابتة تعتمد على الحالة المحفوظة محليًا (remote_state).
+        if account["provider"] == "gemini-web":
+            # Gemini Web لا يملك واجهة لجلب محادثة بعيدة؛ الاستمرار يعتمد
+            # كليًا على الحالة المحفوظة محليًا (remote_state / conversations).
+            # إرجاع معرّف فقط هنا كان يجعل البروتوكول يرسل سياقًا وهميًا إلى
+            # Google فينتهي بخطأ 1097/1003 بدل استئناف المحادثة الحقيقية.
+            raise ProviderError(
+                "هذه المحادثة غير محفوظة محليًا لهذا الحساب؛ اختر محادثة أنشأها البروكسي أو أنشئ محادثة جديدة.",
+                404,
+            )
+        # DeepAI وGigaChat: معرّف المحادثة الثابت يكفي لبدء حالة محلية.
         return {"conversation_id": cid}
 
     # ------------------------------------------------------------ Gemini Web
@@ -262,14 +271,23 @@ class GuestProtocols:
         cookies.update(session.get("cookies", {}))
         return _cookie_string(cookies)
 
-    async def gemini_web_session(self, account, refresh=False):
-        cached = self.gemini_web_sessions.get(account["id"])
-        if cached and cached["expires"] > time.time() and not refresh:
-            return cached
+    async def gemini_web_session(self, account, refresh=False, cookies=None):
+        if cookies is None and not refresh:
+            cached = self.gemini_web_sessions.get(account["id"])
+            if cached and cached["expires"] > time.time():
+                return cached
         headers = dict(GEMINI_WEB_HEADERS)
         credential = account["credential"]
+        base_cookies = {}
         if "=" in credential:
-            headers["Cookie"] = credential
+            for part in credential.split(";"):
+                if "=" in part:
+                    k, v = part.strip().split("=", 1)
+                    base_cookies[k] = v
+        if cookies:
+            base_cookies.update(cookies)
+        if base_cookies:
+            headers["Cookie"] = _cookie_string(base_cookies)
         # جلب الصفحة مع محاولة ثانية واحدة عند رفض مؤقت من Google
         # (429/5xx مثل 503) لأن جلب الصفحة GET آمن ولا يكرّر رسالة.
         last_status = 0
@@ -294,7 +312,7 @@ class GuestProtocols:
                         + "— قد يكون Google يقيّد عنوان الخادم مؤقتًا؛ أعد المحاولة بعد لحظات."
                     ) from None
                 page = response.text
-                cookies = {c.name: c.value for c in client.cookies.jar}
+                fetched = {c.name: c.value for c in client.cookies.jar}
             break
         at = None
         # الصفحة الجديدة لم تعد تحمل SNlM0e دائمًا؛ توكن الإجراء في uS02ke
@@ -313,12 +331,14 @@ class GuestProtocols:
         session = {
             "at": at,
             "sid": fsid.group(1) if fsid else "",
-            "cookies": cookies,
+            "cookies": {**base_cookies, **fetched} if base_cookies else fetched,
             "expires": time.time() + 540,
         }
-        if len(self.gemini_web_sessions) >= 128:
-            self.gemini_web_sessions.pop(next(iter(self.gemini_web_sessions)))
-        self.gemini_web_sessions[account["id"]] = session
+        # تحديث توكن/كوكيز محادثة قائمة لا يبدّل الجلسة المشتركة للحساب.
+        if cookies is None:
+            if len(self.gemini_web_sessions) >= 128:
+                self.gemini_web_sessions.pop(next(iter(self.gemini_web_sessions)))
+            self.gemini_web_sessions[account["id"]] = session
         return session
 
     def _gemini_web_payload(self, prompt, state, at):
@@ -397,10 +417,14 @@ class GuestProtocols:
                     # لتفادي «إجابة فارغة» صامتة.
                     if "BardErrorInfo" in line:
                         code = re.search(r'BardErrorInfo",\s*\[(\d+)', line)
-                        raise ProviderError(
+                        error = ProviderError(
                             "أبلغ Gemini Web عن خطأ داخلي"
                             + (f" (رمز {code.group(1)})." if code else ".")
                         )
+                        error.gemini_reset_state = True
+                        if code:
+                            error.gemini_error_code = int(code.group(1))
+                        raise error
                     try:
                         frames = json.loads(line)
                     except ValueError:
@@ -412,10 +436,14 @@ class GuestProtocols:
                             continue
                         if frame[0] == "er":
                             code = frame[5] if len(frame) > 5 and isinstance(frame[5], int) else ""
-                            raise ProviderError(
+                            error = ProviderError(
                                 "أبلغ Gemini Web عن خطأ في التوليد"
                                 + (f" (رمز {code})." if code != "" else ".")
                             )
+                            error.gemini_reset_state = True
+                            if code != "":
+                                error.gemini_error_code = code
+                            raise error
                         if not isinstance(frame[2], str):
                             continue
                         try:
@@ -442,6 +470,9 @@ class GuestProtocols:
                 raise ProviderError(
                     "انقطع الاتصال بـ Gemini Web؛ لم نعد إرسال الرسالة تلقائيًا."
                 ) from None
+            rotated = {c.name: c.value for c in response.cookies.jar}
+            if rotated:
+                session["cookies"] = {**session.get("cookies", {}), **rotated}
         return text
 
     async def gemini_web_send(self, account, prompt, state, settings):
@@ -457,72 +488,137 @@ class GuestProtocols:
             model_x = selected[2]
         # مهلة أطول للبحث العميق وقد يستغرق دقائق.
         timeout = httpx.Timeout(300, connect=30)
-        continuing = bool(state.get("conversation_id"))
-        session = await self.gemini_web_session(account)
-        # Google يرفض استمرار المحادثة بجلسة مختلفة عن التي أنشأتها
-        # (خطأ داخلي 1097)، فالجلسة المرتبطة بالمحادثة (توكن وكوكيز
-        # إنشائها) تُحفظ مع الحالة وتُعاد استخدامها في كل دورة.
+        context_keys = ("conversation_id", "response_id", "choice_id")
         bound = state.get("_gemini_session")
-        if (
-            continuing
-            and isinstance(bound, dict)
-            and bound.get("cookies")
-        ):
-            session = {
-                "at": bound.get("at") or session["at"],
-                "sid": bound.get("sid") or session["sid"],
-                "cookies": bound["cookies"],
-                "expires": 0,
-            }
-        snapshot = TextSnapshot()
-        try:
-            text = await self._gemini_web_stream_once(
-                account, prompt, state, settings, model_x, session, snapshot, timeout
+        bound_cookies = (
+            dict(bound["cookies"])
+            if isinstance(bound, dict) and isinstance(bound.get("cookies"), dict)
+            else None
+        )
+        has_any_context = any(state.get(key) for key in context_keys)
+        has_context = all(state.get(key) for key in context_keys)
+        if has_any_context and not has_context:
+            raise ProviderError(
+                "حالة محادثة Gemini Web المحفوظة غير مكتملة؛ لا يمكن استئناف المحادثة نفسها.",
+                409,
             )
-        except ProviderError:
-            # فشل قبل وصول أي نص للعميل: لا إعادة إذا سبق بث نص حتى لا
-            # يتكرر النص للعميل.
-            if snapshot.published != "":
-                raise
-            if continuing:
-                # جرّب الجلسة الحالية للحساب مرة واحدة؛ المحادثات القديمة
-                # المحفوظة قبل إضافة ربط الجلسة لا تحمل جلسة أصلية.
+        cached_before = self.gemini_web_sessions.get(account["id"])
+
+        def clear_context():
+            for key in (*context_keys, "_gemini_session"):
+                state.pop(key, None)
+
+        async def stream_once(prompt_value, session, snapshot):
+            return await self._gemini_web_stream_once(
+                account,
+                prompt_value,
+                state,
+                settings,
+                model_x,
+                session,
+                snapshot,
+                timeout,
+            )
+
+        if not has_context:
+            # محادثة جديدة فعلية: فشل قبل بث أي نص يعيد المحاولة مرة واحدة
+            # بجلسة محدثة، مع إبقاء السياق فارغًا.
+            session = await self.gemini_web_session(account)
+            snapshot = TextSnapshot()
+            try:
+                text = await stream_once(prompt, session, snapshot)
+            except ProviderError:
+                if snapshot.published != "":
+                    raise
+                clear_context()
                 session = await self.gemini_web_session(account, refresh=True)
-                try:
-                    text = await self._gemini_web_stream_once(
-                        account,
-                        prompt,
-                        state,
-                        settings,
-                        model_x,
-                        session,
-                        TextSnapshot(),
-                        timeout,
+                text = await stream_once(prompt, session, TextSnapshot())
+        else:
+            # استمرار المحادثة نفسها: نستخدم دائمًا جلسة إنشائها المحفوظة
+            # مع الحالة؛ Google يرفض الاستمرار بجلسة مختلفة (1097).
+            if bound_cookies is not None:
+                if bound.get("at"):
+                    session = {
+                        "at": bound["at"],
+                        "sid": bound.get("sid") or "",
+                        "cookies": dict(bound_cookies),
+                        "expires": 0,
+                    }
+                else:
+                    session = await self.gemini_web_session(
+                        account, cookies=bound_cookies
                     )
-                except ProviderError as exc:
+            else:
+                # حالة قديمة قبل حفظ الجلسة: نجرب جلسة الحساب الحالية
+                # (صالحة دائمًا للحسابات الموثّقة بكوكيز، وربما لا تزال
+                # جلسة الضيف الأصلية موجودة في الذاكرة).
+                session = await self.gemini_web_session(account)
+            original_context = {key: state.get(key) for key in context_keys}
+            expected_conversation = original_context["conversation_id"]
+            snapshot = TextSnapshot()
+            try:
+                text = await stream_once(prompt, session, snapshot)
+            except ProviderError as exc:
+                # لا نعيد الإرسال بعد نشر نص، ولا نستبدل المحادثة أبدًا.
+                # إن رفض Google الجلسة/السياق (1097/1003) نجدّد توكن
+                # الإجراء والكوكيز الدوارة مع الإبقاء على كوكيز الجلسة
+                # الأصلية ثم نعيد المحاولة على المحادثة نفسها.
+                if snapshot.published != "" or not getattr(
+                    exc, "gemini_reset_state", False
+                ):
+                    raise
+                for key, value in original_context.items():
+                    state[key] = value
+                refreshed = None
+                if bound_cookies is not None:
+                    refreshed = await self.gemini_web_session(
+                        account, cookies=bound_cookies
+                    )
+                elif not _is_guest_placeholder(account["credential"]):
+                    refreshed = await self.gemini_web_session(
+                        account, refresh=True
+                    )
+                elif (
+                    cached_before
+                    and isinstance(cached_before.get("cookies"), dict)
+                    and cached_before["cookies"]
+                ):
+                    refreshed = await self.gemini_web_session(
+                        account, cookies=cached_before["cookies"]
+                    )
+                if refreshed is None:
                     raise ProviderError(
                         "تعذّر استمرار محادثة Gemini Web: "
                         + exc.message
-                        + " الجلسة التي أنشأت المحادثة لم تعد صالحة لدى Google؛ ابدأ محادثة جديدة."
+                        + " لا توجد جلسة أصلية محفوظة لهذه المحادثة لاستئنافها.",
+                        getattr(exc, "status", 502),
                     ) from None
-            else:
-                # محادثة جديدة: حدّث الجلسة (توكن وكوكيز جديدان) وأعد مرة
-                # واحدة فقط عند رفض مؤقت من Google.
-                session = await self.gemini_web_session(account, refresh=True)
-                text = await self._gemini_web_stream_once(
-                    account,
-                    prompt,
-                    state,
-                    settings,
-                    model_x,
-                    session,
-                    TextSnapshot(),
-                    timeout,
-                )
+                retry_snapshot = TextSnapshot()
+                try:
+                    text = await stream_once(prompt, refreshed, retry_snapshot)
+                    session = refreshed
+                except ProviderError as retry_exc:
+                    if retry_snapshot.published != "":
+                        raise
+                    raise ProviderError(
+                        "تعذّر استمرار محادثة Gemini Web: "
+                        + retry_exc.message
+                        + " لم تُستبدل المحادثة؛ تحقق من صلاحية جلسة Gemini Web.",
+                        getattr(retry_exc, "status", 502),
+                    ) from None
         if not text.strip():
             raise ProviderError("أعاد Gemini Web إجابة فارغة؛ أعد المحاولة بعد لحظات.")
-        # احفظ الجلسة التي أنشأت/أكملت المحادثة مع الحالة لتستمر الدورات
-        # القادمة على الجلسة نفسها.
+        # حماية الاستمرار: لا نقبل أن يحوّل Google المحادثة إلى محادثة أخرى
+        # بصمت أثناء طلب الاستمرار؛ يجب أن يبقى معرّف المحادثة البعيدة ثابتًا.
+        if has_context and state.get("conversation_id") != expected_conversation:
+            for key, value in original_context.items():
+                state[key] = value
+            raise ProviderError(
+                "تعذّر استمرار محادثة Gemini Web: عاد ردّ Google بمحادثة مختلفة؛ لم تُستبدل المحادثة الأصلية.",
+                502,
+            )
+        # احفظ الجلسة التي أنشأت/أكملت المحادثة (مع الكوكيز الدوّارة) لتستمر
+        # الدورات القادمة على الجلسة نفسها.
         state["_gemini_session"] = {
             "at": session["at"],
             "sid": session["sid"],

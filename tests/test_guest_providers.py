@@ -204,6 +204,367 @@ async def test_gemini_web_binds_session_to_conversation_state():
 
 
 @pytest.mark.asyncio
+async def test_gemini_web_legacy_state_without_bound_session_continues_same_conversation():
+    """حالة قديمة بلا جلسة مربوطة تُكمل المحادثة نفسها ما دامت جلسة
+    الحساب الحالية صالحة، ولا نستبدل المحادثة بمحادثة جديدة."""
+    seen = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("StreamGenerate"):
+            seen.append(request)
+            payload = [
+                None,
+                ["conv-legacy", "resp-new"],
+                None,
+                None,
+                [["choice-new", ["متابعة"]]],
+            ]
+            return httpx.Response(
+                200,
+                text=")]}'\n\n"
+                + json.dumps([["wrb.fr", None, json.dumps(payload)]])
+                + "\n",
+            )
+        return httpx.Response(200, text=GEMINI_PAGE)
+
+    p = Providers(transport=httpx.MockTransport(capture))
+    state = {
+        "conversation_id": "conv-legacy",
+        "response_id": "resp-old",
+        "choice_id": "choice-old",
+    }
+    text = await p.send(acct("gemini-web"), "تابع", state, {})
+    assert text == "متابعة"
+    data = json.loads(json.loads(form(seen[0])["f.req"])[1])
+    assert data[2][:3] == ["conv-legacy", "resp-old", "choice-old"]
+    assert state["conversation_id"] == "conv-legacy"
+    assert state["response_id"] == "resp-new"
+    assert state["choice_id"] == "choice-new"
+    assert state["_gemini_session"]["at"] == "action-token-123"
+
+
+@pytest.mark.asyncio
+async def test_gemini_web_continuation_1097_refreshes_bound_session_same_conversation():
+    """إذا رفض Google الاستمرار بخطأ 1097 نجدّد توكن الإجراء مع الحفاظ على
+    كوكيز الجلسة الأصلية ونكمل محادثة Google نفسها دون تغيير معرّفها."""
+    calls = {
+        "page": 0,
+        "stream": 0,
+        "contexts": [],
+        "cookies": [],
+        "page_cookies": [],
+    }
+    error_stream = (
+        ")]}'\n\n"
+        + json.dumps(
+            [
+                [
+                    "wrb.fr",
+                    None,
+                    None,
+                    None,
+                    None,
+                    [
+                        13,
+                        None,
+                        [
+                            [
+                                "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                                [1097, None],
+                            ]
+                        ],
+                    ],
+                ]
+            ]
+        )
+        + "\n"
+    )
+
+    def stream_payload(cid, rid, choice, text):
+        return (
+            ")]}'\n\n"
+            + json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        None,
+                        json.dumps([None, [cid, rid], None, None, [[choice, [text]]]]),
+                    ]
+                ]
+            )
+            + "\n"
+        )
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            calls["page"] += 1
+            calls["page_cookies"].append(request.headers.get("Cookie", ""))
+            return httpx.Response(
+                200,
+                text=GEMINI_PAGE,
+                headers={"Set-Cookie": f"NID=nid-{calls['page']}; Path=/"},
+            )
+        if request.url.path.endswith("StreamGenerate"):
+            calls["stream"] += 1
+            calls["cookies"].append(request.headers.get("Cookie", ""))
+            data = json.loads(json.loads(form(request)["f.req"])[1])
+            calls["contexts"].append(data[2][0])
+            if calls["stream"] == 1:
+                return httpx.Response(
+                    200, text=stream_payload("conv-web-1", "resp-1", "choice-1", "أول")
+                )
+            if calls["stream"] == 2:
+                return httpx.Response(200, text=error_stream)
+            return httpx.Response(
+                200,
+                text=stream_payload("conv-web-1", "resp-2", "choice-2", "استمرار"),
+            )
+        return httpx.Response(404, text="unmocked")
+
+    p = Providers(transport=httpx.MockTransport(capture))
+    state = {}
+    await p.send(acct("gemini-web"), "أول", state, {})
+    assert state["conversation_id"] == "conv-web-1"
+    text = await p.send(acct("gemini-web"), "ثاني", state, {})
+    assert text == "استمرار"
+    # الطلبان الثاني والثالث يحملان سياق المحادثة نفسها conv-web-1.
+    assert calls["contexts"] == [None, "conv-web-1", "conv-web-1"]
+    # الطلب الأول بالجلسة الأصلية، ثم تجديد الصفحة بنفس الكوكيز، ثم
+    # الاستمرار بالكوكيز المحدّثة.
+    assert calls["cookies"][1] == "NID=nid-1"
+    assert "NID=nid-1" in calls["page_cookies"][1]
+    assert "NID=nid-2" in calls["cookies"][2]
+    assert state["conversation_id"] == "conv-web-1"
+    assert state["response_id"] == "resp-2"
+    assert state["choice_id"] == "choice-2"
+    assert state["_gemini_session"]["cookies"]["NID"] == "nid-2"
+
+
+@pytest.mark.asyncio
+async def test_gemini_web_continuation_without_session_does_not_replace_conversation():
+    """إذا تعذّر استئناف المحادثة الأصلية لا نرسل رسالة في محادثة جديدة
+    صامتًا؛ نُبقي المعرّفات الأصلية ونُبلغ بالخطأ."""
+    contexts = []
+    error_stream = (
+        ")]}'\n\n"
+        + json.dumps(
+            [
+                [
+                    "wrb.fr",
+                    None,
+                    None,
+                    None,
+                    None,
+                    [
+                        13,
+                        None,
+                        [
+                            [
+                                "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                                [1097, None],
+                            ]
+                        ],
+                    ],
+                ]
+            ]
+        )
+        + "\n"
+    )
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("StreamGenerate"):
+            data = json.loads(json.loads(form(request)["f.req"])[1])
+            contexts.append(data[2][0])
+            return httpx.Response(200, text=error_stream)
+        return httpx.Response(200, text=GEMINI_PAGE)
+
+    p = Providers(transport=httpx.MockTransport(capture))
+    p.guest.gemini_web_sessions.clear()
+    state = {
+        "conversation_id": "conv-legacy",
+        "response_id": "resp-old",
+        "choice_id": "choice-old",
+    }
+    with pytest.raises(ProviderError) as exc:
+        await p.send(acct("gemini-web"), "تابع", state, {})
+    assert "1097" in exc.value.message
+    assert contexts == ["conv-legacy"]
+    assert state == {
+        "conversation_id": "conv-legacy",
+        "response_id": "resp-old",
+        "choice_id": "choice-old",
+    }
+
+
+@pytest.mark.asyncio
+async def test_guest_conversation_unknown_id_raises_instead_of_echoing_id():
+    p = make_providers()
+    with pytest.raises(ProviderError) as exc:
+        await p.conversation(acct("gemini-web"), "conv-unknown")
+    assert exc.value.status == 404
+
+
+@pytest.mark.asyncio
+async def test_gemini_web_rejects_different_conversation_id_on_continuation():
+    """لا تُستبدل المحادثة الأصلية بصمت إذا أعاد Google معرّف محادثة آخر."""
+    responses = []
+
+    def stream_payload(cid, rid, choice, text):
+        return (
+            ")]}'\n\n"
+            + json.dumps(
+                [
+                    [
+                        "wrb.fr",
+                        None,
+                        json.dumps([None, [cid, rid], None, None, [[choice, [text]]]]),
+                    ]
+                ]
+            )
+            + "\n"
+        )
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("StreamGenerate"):
+            index = len(responses)
+            responses.append(request)
+            if index == 0:
+                return httpx.Response(
+                    200, text=stream_payload("conv-original", "r1", "rc1", "أول")
+                )
+            return httpx.Response(
+                200, text=stream_payload("conv-other", "r2", "rc2", "رد آخر")
+            )
+        return httpx.Response(200, text=GEMINI_PAGE)
+
+    p = Providers(transport=httpx.MockTransport(capture))
+    state = {}
+    await p.send(acct("gemini-web"), "أول", state, {})
+    with pytest.raises(ProviderError) as exc:
+        await p.send(acct("gemini-web"), "تابع", state, {})
+    assert "محادثة مختلفة" in exc.value.message
+    assert state["conversation_id"] == "conv-original"
+    assert state["response_id"] == "r1"
+    assert state["choice_id"] == "rc1"
+
+
+def test_gemini_web_fixed_local_conversation_id_continues_after_restart(
+    tmp_path, monkeypatch
+):
+    """الوضع الثابت بمعرّف محادثة محلي يحلّ إلى حالة Google الأصلية ويستمر في
+    المحادثة نفسها، ويحفظ الربط ليبقى بعد إعادة تشغيل البروكسي."""
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-admin-password-local")
+    stream_requests = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(
+                200,
+                text=GEMINI_PAGE,
+                headers={"Set-Cookie": "NID=bound-nid; Path=/"},
+            )
+        if request.url.path.endswith("StreamGenerate"):
+            stream_requests.append(request)
+            index = len(stream_requests)
+            payload = [
+                None,
+                ["c_live_1", f"r{index}"],
+                None,
+                None,
+                [[f"rc{index}", [f"رد {index}"]]],
+            ]
+            return httpx.Response(
+                200,
+                text=")]}'\n\n"
+                + json.dumps([["wrb.fr", None, json.dumps(payload)]])
+                + "\n",
+            )
+        return httpx.Response(404, text="unmocked")
+
+    upstream = Providers(transport=httpx.MockTransport(capture))
+    app = create_app(tmp_path, upstream)
+    from fastapi.testclient import TestClient
+
+    c = TestClient(app, raise_server_exceptions=False)
+    assert (
+        c.post(
+            "/admin/api/login", json={"password": "test-admin-password-local"}
+        ).status_code
+        == 200
+    )
+    account = c.post(
+        "/admin/api/accounts",
+        json={"provider": "gemini-web", "credential": "", "label": "GW Fixed"},
+    ).json()
+    aid = account["id"]
+    assert c.post(f"/admin/api/accounts/{aid}/connect").status_code == 200
+    key = c.post("/admin/api/keys", json={"name": "k", "models": ["*"]}).json()["key"]
+    headers = {"Authorization": "Bearer " + key}
+    model = "gemini-web/gemini-3.5-flash"
+    first = c.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": model, "messages": [{"role": "user", "content": "أول"}]},
+    )
+    assert first.status_code == 200
+    assert first.json()["choices"][0]["message"]["content"] == "رد 1"
+    local_id = first.json()["conversation_id"]
+    assert app.state.store.conversation_summaries()[0]["remote_id"] == "c_live_1"
+    assert (
+        c.patch(
+            f"/admin/api/accounts/{aid}",
+            json={
+                "settings": {
+                    "conversation_mode": "fixed",
+                    "conversation_id": local_id,
+                    "model": "gemini-3.5-flash",
+                }
+            },
+        ).status_code
+        == 200
+    )
+    second = c.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": model, "messages": [{"role": "user", "content": "تابع"}]},
+    )
+    assert second.status_code == 200
+    assert second.json()["choices"][0]["message"]["content"] == "رد 2"
+    second_req = form(stream_requests[1])
+    second_data = json.loads(json.loads(second_req["f.req"])[1])
+    assert second_data[2][:3] == ["c_live_1", "r1", "rc1"]
+    assert "NID=bound-nid" in stream_requests[1].headers.get("Cookie", "")
+    stored = app.state.store.remote_state(aid, local_id)
+    assert stored["conversation_id"] == "c_live_1"
+    assert stored["response_id"] == "r2"
+    c.close()
+    app.state.store.close()
+
+    restarted = create_app(tmp_path, Providers(transport=httpx.MockTransport(capture)))
+    c2 = TestClient(restarted, raise_server_exceptions=False)
+    assert (
+        c2.post(
+            "/admin/api/login", json={"password": "test-admin-password-local"}
+        ).status_code
+        == 200
+    )
+    third = c2.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": model, "messages": [{"role": "user", "content": "مرة أخرى"}]},
+    )
+    assert third.status_code == 200
+    assert third.json()["choices"][0]["message"]["content"] == "رد 3"
+    third_req = form(stream_requests[2])
+    third_data = json.loads(json.loads(third_req["f.req"])[1])
+    assert third_data[2][:3] == ["c_live_1", "r2", "rc2"]
+    assert "NID=bound-nid" in stream_requests[2].headers.get("Cookie", "")
+    assert restarted.state.store.remote_state(aid, local_id)["conversation_id"] == "c_live_1"
+    c2.close()
+    restarted.state.store.close()
+
+
+@pytest.mark.asyncio
 async def test_gemini_web_reports_bard_error_info_instead_of_empty():
     error_stream = (
         ")]}'\n\n"
