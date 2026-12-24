@@ -83,8 +83,13 @@
       waitingWorker?.postMessage({ type: "ACTIVATE_UPDATE" }),
     );
   navigator.serviceWorker
-    .register("/sw.js", { scope: "/" })
+    .register("/sw.js", { scope: "/", updateViaCache: "none" })
     .then((registration) => {
+      const checkUpdate = () => registration.update().catch(() => {});
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") checkUpdate();
+      });
+      window.addEventListener("pageshow", checkUpdate);
       if (registration.waiting) offerUpdate(registration.waiting);
       registration.addEventListener("updatefound", () => {
         const worker = registration.installing;
