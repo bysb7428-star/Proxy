@@ -29,7 +29,13 @@ from .protocol import (
     response_chunks,
     response_messages,
 )
-from .provider_types import NO_FIXED_CHAT, OFFICIAL_APIS, PROVIDER_INFO, ProviderError
+from .provider_types import (
+    GUEST_CHAT_PROVIDERS,
+    NO_FIXED_CHAT,
+    OFFICIAL_APIS,
+    PROVIDER_INFO,
+    ProviderError,
+)
 from .providers import Providers
 from .store import Store
 
@@ -50,7 +56,7 @@ def create_app(directory=None, providers=None):
     upstream = providers or Providers()
     engine = Engine(store, upstream)
     app = FastAPI(
-        title="Aurum Proxy", version="12.2.2", docs_url="/api-docs", redoc_url=None
+        title="Aurum Proxy", version="12.3.0", docs_url="/api-docs", redoc_url=None
     )
     app.state.store = store
     app.state.providers = upstream
@@ -195,7 +201,7 @@ def create_app(directory=None, providers=None):
         return {
             "status": "ok",
             "service": "aurum-proxy",
-            "version": "12.2.2",
+            "version": "12.3.0",
             "commit": os.getenv("RAILWAY_GIT_COMMIT_SHA", "")[:12],
         }
 
@@ -302,7 +308,7 @@ def create_app(directory=None, providers=None):
             "events": events,
             "stats": stats,
             "daily": daily,
-            "version": "12.2.2",
+            "version": "12.3.0",
         }
 
     async def register(data, source, enabled):
@@ -605,15 +611,35 @@ def create_app(directory=None, providers=None):
         limit: int = 50,
         who=Depends(admin),
     ):
-        return await upstream.chats(
-            account(aid), project, cursor, max(0, offset), min(200, max(1, limit))
+        value = account(aid)
+        result = await upstream.chats(
+            value, project, cursor, max(0, offset), min(200, max(1, limit))
         )
+        if value["provider"] in GUEST_CHAT_PROVIDERS:
+            # جلسات الضيف بلا قوائم محادثات لدى المزوّد؛ عرض المحادثات التي
+            # أنشأها البروكسي نفسه وحفظها محليًا ليختار المستخدم منها فعليًا.
+            local = store.remote_chat_summaries(
+                aid, max(0, offset), min(200, max(1, limit))
+            )
+            known = {item["id"] for item in result.get("items", [])}
+            result = {
+                **result,
+                "items": [
+                    *(result.get("items") or []),
+                    *(c for c in local if c["id"] not in known),
+                ],
+                "local": True,
+            }
+        return result
 
     @app.post("/admin/api/accounts/{aid}/new-chat")
     async def new_chat(aid: str, request: Request, who=Depends(admin)):
         value = account(aid)
         if value["provider"] in NO_FIXED_CHAT:
-            raise ApiError(400, "ابدأ هذه المحادثة من مختبر الدردشة أو تطبيق العميل.")
+            raise ApiError(
+                400,
+                "حسابات API الرسمية بلا محادثات ويب؛ ابدأ المحادثة من مختبر الدردشة أو تطبيق العميل.",
+            )
         data = await body(request)
         settings = {
             **value["settings"],
@@ -631,7 +657,14 @@ def create_app(directory=None, providers=None):
             state,
             settings,
         )
-        if value["provider"] in ("gemini", "deepseek", "gemini-web", "giga", "deepai"):
+        if value["provider"] in (
+            "gemini",
+            "deepseek",
+            "gemini-web",
+            "giga",
+            "deepai",
+            "chatgpt_guest",
+        ):
             store.save_remote_state(aid, state)
         store.event("chat_created", aid)
         return {

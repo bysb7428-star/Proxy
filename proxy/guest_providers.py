@@ -252,11 +252,12 @@ class GuestProtocols:
         return {"items": []}
 
     async def conversation(self, account, cid):
-        if account["provider"] == "gemini-web":
-            # Gemini Web لا يملك واجهة لجلب محادثة بعيدة؛ الاستمرار يعتمد
-            # كليًا على الحالة المحفوظة محليًا (remote_state / conversations).
-            # إرجاع معرّف فقط هنا كان يجعل البروتوكول يرسل سياقًا وهميًا إلى
-            # Google فينتهي بخطأ 1097/1003 بدل استئناف المحادثة الحقيقية.
+        if account["provider"] in ("gemini-web", "chatgpt_guest"):
+            # Gemini Web وChatGPT Guest لا يملكان واجهة لجلب محادثة بعيدة
+            # (ضيف OpenAI بلا جلسة محفوظة)، والاستمرار يعتمد كليًا على الحالة
+            # المحفوظة محليًا (remote_state / conversations). إرجاع معرّف فقط
+            # هنا كان يجعل البروتوكول يرسل سياقًا وهميًا إلى المزوّد فينتهي
+            # بخطأ 1097/1003 أو رفض متابعة بدل استئناف المحادثة الحقيقية.
             raise ProviderError(
                 "هذه المحادثة غير محفوظة محليًا لهذا الحساب؛ اختر محادثة أنشأها البروكسي أو أنشئ محادثة جديدة.",
                 404,

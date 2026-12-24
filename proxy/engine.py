@@ -342,6 +342,7 @@ class Engine:
                 "gemini-web",
                 "giga",
                 "deepai",
+                "chatgpt_guest",
             ):
                 cached = self.store.remote_state(account["id"], fixed)
                 if cached:
@@ -518,6 +519,7 @@ class Engine:
                     "gemini-web",
                     "giga",
                     "deepai",
+                    "chatgpt_guest",
                 ):
                     self.store.save_remote_state(account["id"], state, alias=fixed)
                 self.store.run(

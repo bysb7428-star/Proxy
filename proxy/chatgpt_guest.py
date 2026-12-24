@@ -53,6 +53,9 @@ async def discover(client, checked):
         "projects": [],
         "chats": [],
         "capabilities": {"projects": False, "attachments": False, "tools": "emulated"},
+        "warnings": [
+            "جلسات الضيف لا تعرض قوائم محادثات OpenAI؛ المحادثات التي ينشئها البروكسي تُحفظ محليًا وتظهر في «المحادثة المختارة»، والاستمرار عليها حقيقي لدى OpenAI.",
+        ],
     }
 
 
@@ -71,6 +74,15 @@ async def send(client, checked, prompt, state):
         )
     token = await handshake(client, checked, headers)
     cid = state.get("conversation_id")
+    parent = state.get("parent_message_id")
+    if cid and not parent:
+        # متابعة محادثة قائمة تحتاج عقدة الرد الأخيرة؛ إرسال عقدة عشوائية
+        # كان يرفضها OpenAI أو يفتح تفرعًا بلا سياق، فنوقف مبكرًا برسالة واضحة
+        # بدل فشل غامض لدى الخدمة.
+        raise ProviderError(
+            "حالة هذه المحادثة غير مكتملة لهذا الحساب؛ اختر محادثة أنشأها البروكسي من «المحادثة المختارة» أو أنشئ محادثة جديدة.",
+            404,
+        )
     payload = {
         "action": "next",
         "messages": [
@@ -80,7 +92,7 @@ async def send(client, checked, prompt, state):
                 "content": {"content_type": "text", "parts": [prompt]},
             }
         ],
-        "parent_message_id": state.get("parent_message_id") or str(uuid.uuid4()),
+        "parent_message_id": parent or str(uuid.uuid4()),
         "model": "auto",
         "timezone_offset_min": 180,
         "history_and_training_disabled": True,

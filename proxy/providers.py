@@ -363,7 +363,7 @@ class Providers:
             if not rid or not choice:
                 raise ProviderError("تعذر جلب معلومات متابعة محادثة Gemini.")
             return {"conversation_id": cid, "response_id": rid, "choice_id": choice}
-        if account["provider"] in ("gemini-web", "deepai", "giga"):
+        if account["provider"] in ("gemini-web", "deepai", "giga", "chatgpt_guest"):
             return await self.guest.conversation(account, cid)
         for chat in (await self.chats(account))["items"]:
             if chat["id"] == cid:

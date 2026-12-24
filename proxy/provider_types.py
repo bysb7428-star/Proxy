@@ -16,7 +16,13 @@ PROVIDER_INFO = {
 }
 
 OFFICIAL_APIS = frozenset(("openai_api", "gemini_api"))
-NO_FIXED_CHAT = OFFICIAL_APIS | {"chatgpt_guest"}
+# ChatGPT Guest يدعم الآن «متابعة محادثة مختارة» بشكل حقيقي: البروكسي ينشئ
+# المحادثة لدى OpenAI ويحفظ معرّفها وعقدة المتابعة ويعيد استخدامها؛ وتبقى
+# واجهات API الرسمية وحدها بلا محادثات ثابتة لأنها بلا جلسة ويب أصلاً.
+NO_FIXED_CHAT = OFFICIAL_APIS
+# مزوّدو الضيف: بلا قوائم محادثات لدى الخدمة، وقوائمهم في اللوحة تأتي من
+# المحادثات التي أنشأها البروكسي وحفظها محليًا.
+GUEST_CHAT_PROVIDERS = frozenset(("chatgpt_guest", "gemini-web", "deepai", "giga"))
 
 
 class ProviderError(Exception):

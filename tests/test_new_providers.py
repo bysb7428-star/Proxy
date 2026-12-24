@@ -321,3 +321,171 @@ def test_guest_stops_when_upstream_requires_verification(dashboard):
         assert response.status_code == 502
         assert "secret" not in response.text
     store.close()
+
+
+# ---------------------- «متابعة محادثة مختارة» لضيف ChatGPT (حقيقية) ---------
+def _guest_upstream(turns):
+    """ردود backend-anon بأشكالها الفعلية مع التقاط أجسام الطلبات."""
+
+    def handler(request):
+        assert request.url.host == "android.chat.openai.com"
+        if request.url.path.endswith("/chat-requirements"):
+            return httpx.Response(200, json={"token": "fixture-guest-token"})
+        assert request.url.path == "/backend-anon/f/conversation"
+        turns.append(json.loads(request.content))
+        reply = {
+            "conversation_id": "remote-guest-chat",
+            "message": {
+                "id": "assistant-%d" % len(turns),
+                "author": {"role": "assistant"},
+                "content": {"parts": ["guest answer"]},
+                "status": "finished_successfully",
+            },
+        }
+        return httpx.Response(
+            200, text="data: " + json.dumps(reply) + "\n\ndata: [DONE]\n\n"
+        )
+
+    return handler
+
+
+def _connect_guest(client):
+    created = client.post("/admin/api/accounts", json={"provider": "chatgpt_guest"})
+    assert created.status_code == 200
+    aid = created.json()["id"]
+    assert client.post(f"/admin/api/accounts/{aid}/connect").status_code == 200
+    return aid
+
+
+def test_guest_fixed_chat_create_save_and_continue(dashboard):
+    """سلوك «متابعة محادثة مختارة» لضيف ChatGPT بشكل حقيقي: البروكسي ينشئ
+    المحادثة لدى OpenAI، يحفظ معرّفها وعقدة الرد الأخيرة، ثم يواصل عليها
+    فعليًا دون إعادة سياق العميل."""
+    turns = []
+    store, client = dashboard(_guest_upstream(turns))
+    with client:
+        aid = _connect_guest(client)
+        created = client.post(f"/admin/api/accounts/{aid}/new-chat", json={})
+        assert created.status_code == 200
+        assert created.json()["id"] == "remote-guest-chat"
+        # رسالة الإنشاء وصلت بلا معرّف محادثة: محادثة جديدة فعلًا.
+        assert "conversation_id" not in turns[0]
+        saved = store.remote_state(aid, "remote-guest-chat")
+        assert saved["conversation_id"] == "remote-guest-chat"
+        assert saved["parent_message_id"] == "assistant-1"
+        # اختيار المحادثة كمحادثة ثابتة مسموح الآن لضيف ChatGPT.
+        patched = client.patch(
+            "/admin/api/accounts/" + aid,
+            json={
+                "settings": {
+                    "conversation_mode": "fixed",
+                    "conversation_id": "remote-guest-chat",
+                }
+            },
+        )
+        assert patched.status_code == 200
+        headers = app_key(client, ["gpt-guest"])
+        first = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "gpt-guest",
+                "messages": [{"role": "user", "content": "متابعة أولى"}],
+            },
+        )
+        assert first.status_code == 200
+        assert first.json()["choices"][0]["message"]["content"] == "guest answer"
+        # استمرار حقيقي: نفس المعرّف وعقدة الرد الأخيرة المحفوظة.
+        assert turns[1]["conversation_id"] == "remote-guest-chat"
+        assert turns[1]["parent_message_id"] == "assistant-1"
+        # الرسالة الجديدة فقط تُرسل، دون إعادة رسالة الإنشاء الافتتاحية.
+        prompt = turns[1]["messages"][0]["content"]["parts"][0]
+        assert prompt.endswith("متابعة أولى")
+        assert "هذه محادثة جديدة لمساعدي" not in prompt
+        second = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": "gpt-guest",
+                "messages": [{"role": "user", "content": "متابعة ثانية"}],
+            },
+        )
+        assert second.status_code == 200
+        # المحادثة الثابتة تلتقط عقدة الرد الأحدث بعد كل دور.
+        assert turns[2]["parent_message_id"] == "assistant-2"
+        assert (
+            store.remote_state(aid, "remote-guest-chat")["parent_message_id"]
+            == "assistant-3"
+        )
+    store.close()
+
+
+def test_guest_fixed_mode_requires_proxy_saved_chat(dashboard):
+    """محادثة ثابتة لم تنشئها البوابة تُرفض برسالة واضحة قبل أي اتصال."""
+    turns = []
+    store, client = dashboard(_guest_upstream(turns))
+    with client:
+        aid = _connect_guest(client)
+        patched = client.patch(
+            "/admin/api/accounts/" + aid,
+            json={
+                "settings": {
+                    "conversation_mode": "fixed",
+                    "conversation_id": "never-seen",
+                }
+            },
+        )
+        assert patched.status_code == 200
+        failed = client.post(
+            "/v1/chat/completions",
+            headers=app_key(client, ["gpt-guest"]),
+            json={
+                "model": "gpt-guest",
+                "messages": [{"role": "user", "content": "مرحبا"}],
+            },
+        )
+        assert failed.status_code == 404
+        assert "غير محفوظة محليًا" in failed.text
+        # لم يغادر أي طلب إلى OpenAI في هذه الحالة.
+        assert turns == []
+    store.close()
+
+
+def test_guest_chats_list_proxy_created_chats(dashboard):
+    """قائمة محادثات ضيف ChatGPT تعرض المحادثات التي أنشأها البروكسي."""
+    turns = []
+    store, client = dashboard(_guest_upstream(turns))
+    with client:
+        aid = _connect_guest(client)
+        empty = client.get(f"/admin/api/accounts/{aid}/chats")
+        assert empty.status_code == 200
+        assert empty.json()["items"] == []
+        client.post(f"/admin/api/accounts/{aid}/new-chat", json={})
+        listing = client.get(f"/admin/api/accounts/{aid}/chats")
+        items = listing.json()["items"]
+        assert [item["id"] for item in items] == ["remote-guest-chat"]
+        assert "محادثة محفوظة" in items[0]["title"]
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_guest_send_rejects_existing_chat_without_parent():
+    """متابعة محادثة قائمة بلا عقدة رد محفوظة تتوقف مبكرًا برسالة واضحة."""
+    from proxy.providers import ProviderError
+
+    def handler(request):
+        if request.url.path.endswith("/chat-requirements"):
+            return httpx.Response(200, json={"token": "t"})
+        return httpx.Response(500)
+
+    p = Providers(transport=httpx.MockTransport(handler))
+    account = {
+        "id": "test-guest",
+        "provider": "chatgpt_guest",
+        "credential": "",
+        "settings": {},
+        "catalog": {},
+    }
+    with pytest.raises(ProviderError) as exc:
+        await p.send(account, "مرحبا", {"conversation_id": "c-1"}, {})
+    assert "غير مكتملة" in exc.value.message

@@ -134,6 +134,23 @@ CREATE TABLE IF NOT EXISTS admin_sessions(hash TEXT PRIMARY KEY, expires REAL);
         )
         return self.unseal(rows[0]["state"]) if rows else None
 
+    def remote_chat_summaries(self, account_id, offset=0, limit=50):
+        """قائمة المحادثات التي أنشأها البروكسي وحفظها محليًا لهذا الحساب،
+        لعرضها في «المحادثة المختارة» لمزوّدي الضيف بلا قوائم لدى الخدمة."""
+        rows = self.rows(
+            "SELECT remote_id,updated FROM remote_chats WHERE account_id=? "
+            "ORDER BY updated DESC LIMIT ? OFFSET ?",
+            (account_id, max(0, limit), max(0, offset)),
+        )
+        return [
+            {
+                "id": row["remote_id"],
+                "title": "محادثة محفوظة · "
+                + time.strftime("%Y-%m-%d %H:%M", time.localtime(row["updated"])),
+            }
+            for row in rows
+        ]
+
     def save_remote_state(self, account_id, state, alias=None):
         remote_ids = []
         if state.get("conversation_id"):
