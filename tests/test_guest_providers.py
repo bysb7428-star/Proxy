@@ -1003,3 +1003,124 @@ def test_guest_account_registers_connects_and_completes(tmp_path, monkeypatch):
     )
     c.close()
     app.state.store.close()
+
+
+# ------------------------------------------- موت الجلسة مع حالة قديمة (1097)
+def test_gemini_web_dead_session_rebuilds_from_client_history(tmp_path, monkeypatch):
+    """حالة قديمة أُنشئت قبل حفظ ربط الجلسة وسجل الحوار (كما في الإصدار
+    12.1.0) وبعد إعادة تشغيل الخادم: Google يرفض الاستمرار بجلسة أخرى برمز
+    1097. يجب أن يستمد المحرك سياق إعادة البناء من تاريخ رسائل العميل
+    ويُعاد بناء المحادثة في محادثة جديدة بدل رسالة «ابدأ محادثة جديدة»."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-admin-password-local")
+    seen = []
+    creations = {"n": 0}
+
+    def reject_continuations(request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.host == "gemini.google.com" and url.path == "/":
+            return httpx.Response(200, text=GEMINI_PAGE)
+        if url.host == "gemini.google.com" and url.path.endswith("StreamGenerate"):
+            freq = json.loads(form(request)["f.req"])
+            data = json.loads(freq[1])
+            context = data[2] or []
+            prompt = data[0][0]
+            if context and context[0]:
+                # جلسة الإنشاء ماتت: أي استمرار يُرفض برمز 1097.
+                seen.append({"context": context[0], "prompt": prompt})
+                line = json.dumps(
+                    [["er", "diag", "BardErrorInfo", [1097, "session expired"]]]
+                )
+                return httpx.Response(200, text=")]}'\n\n" + line + "\n")
+            # محادثة جديدة (أول رسالة أو إعادة بناء): تنجح بمعرّف جديد.
+            creations["n"] += 1
+            cid = "conv-web-" + str(creations["n"])
+            seen.append({"context": "", "prompt": prompt})
+            payload = [
+                None,
+                [cid, "resp-" + cid],
+                None,
+                None,
+                [["choice-" + cid, ["رد بعد إعادة البناء وسياق كامل"]]],
+            ]
+            stream = (
+                ")]}'\n\n"
+                + json.dumps([["wrb.fr", None, json.dumps(payload)]])
+                + "\n"
+            )
+            return httpx.Response(200, text=stream)
+        return httpx.Response(404, text="unmocked " + str(url))
+
+    app = create_app(tmp_path, Providers(transport=httpx.MockTransport(reject_continuations)))
+    c = TestClient(app, raise_server_exceptions=False)
+    assert (
+        c.post(
+            "/admin/api/login", json={"password": "test-admin-password-local"}
+        ).status_code
+        == 200
+    )
+    account = c.post(
+        "/admin/api/accounts", json={"provider": "gemini-web", "credential": ""}
+    ).json()
+    assert c.post("/admin/api/accounts/" + account["id"] + "/connect").status_code == 200
+    key = c.post("/admin/api/keys", json={"name": "k", "models": ["*"]}).json()["key"]
+    headers = {**{"Authorization": "Bearer " + key}, "X-Conversation-ID": "test-chat-1"}
+    first = "احفظ هذا الرقم السري: 4197. أكّد الحفظ بكلمة واحدة."
+    r1 = c.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={"model": "gemini-web/gemini-3.5-flash", "messages": [{"role": "user", "content": first}]},
+    )
+    assert r1.status_code == 200, r1.text[:400]
+    cid = "test-chat-1"
+    answer1 = r1.json()["choices"][0]["message"]["content"]
+    assert creations["n"] == 1
+
+    # محاكاة حالة الإصدار القديم: حذف ربط الجلسة وسجل الحوار من الحالة المحفوظة.
+    store = app.state.store
+    state = store.local_conversation_state(account["id"], cid)
+    assert state and state.get("conversation_id")
+    state.pop("_gemini_session", None)
+    state.pop("gemini_web_transcript", None)
+    store.run(
+        "UPDATE conversations SET state=? WHERE id=?",
+        (store.seal(state), cid),
+    )
+    store.save_remote_state(account["id"], state)
+
+    # متابعة بعد إعادة التشغيل بتاريخ كامل من العميل — كانت تفشل بـ1097.
+    r2 = c.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={
+            "model": "gemini-web/gemini-3.5-flash",
+            "messages": [
+                {"role": "user", "content": first},
+                {"role": "assistant", "content": answer1},
+                {"role": "user", "content": "ما هو الرقم السري؟ أجب بالرقم فقط."},
+            ],
+        },
+    )
+    assert r2.status_code == 200, r2.text[:400]
+    assert r2.json()["choices"][0]["message"]["content"] == "رد بعد إعادة البناء وسياق كامل"
+
+    # محاولتا استمرار رُفضتا بـ1097، ثم نجحت إعادة البناء في محادثة جديدة.
+    continuations = [r for r in seen if r["context"]]
+    assert len(continuations) == 2
+    assert continuations[0]["context"] == state["conversation_id"]
+    rebuild = seen[-1]
+    assert rebuild["context"] == ""
+    # سياق العميل بُذر في إعادة البناء: الرقم السري ورد المساعد السابق موجودان.
+    assert "4197" in rebuild["prompt"]
+    assert answer1 in rebuild["prompt"]
+
+    # المحادثة المحفوظة تحولت للمحادثة الجديدة وتحمل سجل حوار محدثًا.
+    saved = store.local_conversation_state(account["id"], cid)
+    assert saved["conversation_id"] == "conv-web-2"
+    assert saved["rebuilt_from"] == state["conversation_id"]
+    assert saved["gemini_web_transcript"][-2]["role"] == "user"
+    assert saved["gemini_web_transcript"][-2]["content"].endswith("أجب بالرقم فقط.")
+    assert saved["gemini_web_transcript"][-1]["role"] == "assistant"
+    c.close()
+    app.state.store.close()

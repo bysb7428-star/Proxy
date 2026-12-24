@@ -50,7 +50,7 @@ def create_app(directory=None, providers=None):
     upstream = providers or Providers()
     engine = Engine(store, upstream)
     app = FastAPI(
-        title="Aurum Proxy", version="12.2.1", docs_url="/api-docs", redoc_url=None
+        title="Aurum Proxy", version="12.2.2", docs_url="/api-docs", redoc_url=None
     )
     app.state.store = store
     app.state.providers = upstream
@@ -195,7 +195,7 @@ def create_app(directory=None, providers=None):
         return {
             "status": "ok",
             "service": "aurum-proxy",
-            "version": "12.2.1",
+            "version": "12.2.2",
             "commit": os.getenv("RAILWAY_GIT_COMMIT_SHA", "")[:12],
         }
 
@@ -302,7 +302,7 @@ def create_app(directory=None, providers=None):
             "events": events,
             "stats": stats,
             "daily": daily,
-            "version": "12.2.1",
+            "version": "12.2.2",
         }
 
     async def register(data, source, enabled):

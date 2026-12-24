@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from jsonschema import Draft202012Validator, SchemaError
 
 from .chatgpt_models import select_model
+from .guest_providers import GEMINI_WEB_TRANSCRIPT_TURNS
 from .protocol import canonical, completion, content_text, parse_tools, prompt_for
 from .provider_types import OFFICIAL_APIS, ProviderError
 
@@ -345,6 +346,26 @@ class Engine:
                 cached = self.store.remote_state(account["id"], fixed)
                 if cached:
                     state = cached
+            if (
+                account["provider"] == "gemini-web"
+                and state.get("conversation_id")
+                and not state.get("gemini_web_transcript")
+            ):
+                # حالة قديمة أُنشئت قبل أن يبدأ البروكسي بحفظ سجل الحوار:
+                # نستمد سياق إعادة البناء من تاريخ رسائل العميل نفسه حتى
+                # تبقى إعادة بناء المحادثة ممكنة عندما تموت جلسة إنشائها
+                # لدى Google (رمز 1097) بدل مطالبة المستخدم بمحادثة جديدة.
+                seed = [
+                    {
+                        "role": message["role"],
+                        "content": content_text(message.get("content"))[:4000],
+                    }
+                    for message in messages
+                    if message["role"] in ("user", "assistant")
+                    and content_text(message.get("content"))
+                ][-2 * GEMINI_WEB_TRANSCRIPT_TURNS:]
+                if seed:
+                    state["gemini_web_transcript"] = seed
             replay_history = account["provider"] in OFFICIAL_APIS or (
                 account["provider"] == "chatgpt_guest"
                 and not state.get("conversation_id")

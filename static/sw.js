@@ -1,5 +1,5 @@
 "use strict";
-const CACHE = "aurum-public-v13-gemini-web-fixed";
+const CACHE = "aurum-public-v14-gemini-web-continuity";
 const ASSETS = [
   "/offline",
   "/assets/app.css",

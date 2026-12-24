@@ -598,7 +598,13 @@ class GuestProtocols:
                 if refreshed is None:
                     if self._gemini_transcript(state):
                         rebuilt_out = await self._gemini_web_rebuild(
-                            account, prompt, state, settings, model_x, timeout
+                            account,
+                            prompt,
+                            state,
+                            settings,
+                            model_x,
+                            timeout,
+                            fallback_session=session,
                         )
                         if rebuilt_out is not None:
                             text, session = rebuilt_out
@@ -625,7 +631,13 @@ class GuestProtocols:
                         # عند الحفظ، فتستمر فعليًا بدل فشل واضح للعميل.
                         if self._gemini_transcript(state):
                             rebuilt_out = await self._gemini_web_rebuild(
-                                account, prompt, state, settings, model_x, timeout
+                                account,
+                                prompt,
+                                state,
+                                settings,
+                                model_x,
+                                timeout,
+                                fallback_session=refreshed,
                             )
                             if rebuilt_out is not None:
                                 text, session = rebuilt_out
@@ -712,11 +724,13 @@ class GuestProtocols:
         )
 
     async def _gemini_web_rebuild(
-        self, account, prompt, state, settings, model_x, timeout
+        self, account, prompt, state, settings, model_x, timeout, fallback_session=None
     ):
         """إعادة بناء محادثة ماتت جلسة إنشائها نهائيًا لدى Google في محادثة
         جديدة مع سجل الحوار المحفوظ. تعيد (النص، الجلسة) عند النجاح أو None
-        عند الفشل. لا تُستدعى بعد بث أي نص للعميل، ولا تبدأ بدون سجل حوار."""
+        عند الفشل. لا تُستدعى بعد بث أي نص للعميل، ولا تبدأ بدون سجل حوار.
+        عند تعذر جلب جلسة جديدة تُستخدم الجلسة البديلة (آخر جلسة متاحة
+        من محاولات الاستئناف) حتى لا يفشل الإنقاذ بسبب تقييد مؤقت."""
         if not self._gemini_transcript(state):
             return None
         try:
@@ -725,7 +739,12 @@ class GuestProtocols:
                 state.pop(key, None)
             state["rebuilt_from"] = rebuilt_from
             rebuild_prompt = self._gemini_rebuild_prompt(state, prompt)
-            session = await self.gemini_web_session(account, refresh=True)
+            try:
+                session = await self.gemini_web_session(account, refresh=True)
+            except ProviderError:
+                if fallback_session is None:
+                    return None
+                session = fallback_session
             snapshot = TextSnapshot()
             text = await self._gemini_web_stream_once(
                 account,
