@@ -50,6 +50,11 @@ GEMINI_WEB_HEADERS = {
     "x-same-domain": "1",
     "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
 }
+
+# حدود سجل الحوار المحفوظ مع حالة المحادثة لإعادة بناء السياق عندما تموت
+# جلسة الإنشاء نهائيًا لدى Google (لا يمكن متابعة المحادثة بجلسة أخرى: 1097).
+GEMINI_WEB_TRANSCRIPT_TURNS = 10
+GEMINI_WEB_TRANSCRIPT_CHARS = 16000
 # (المعرّف، الاسم المعروض، ترويسة النموذج x-goog-ext-525001261-jspb)
 GEMINI_WEB_MODELS = [
     (
@@ -328,9 +333,11 @@ class GuestProtocols:
                 "لم يُعثر على توكن إجراء Gemini Web صالح في الصفحة؛ أعد المحاولة لاحقًا."
             )
         fsid = re.search(r'"FdrFJe":"([\d-]+)"', page)
+        build = re.search(r'"cfb2h":"([^"]+)"', page)
         session = {
             "at": at,
             "sid": fsid.group(1) if fsid else "",
+            "build": build.group(1) if build else "",
             "cookies": {**base_cookies, **fetched} if base_cookies else fetched,
             "expires": time.time() + 540,
         }
@@ -386,7 +393,8 @@ class GuestProtocols:
             headers["Cookie"] = cookies
         body = self._gemini_web_payload(prompt, state, session["at"])
         params = {
-            "bl": GEMINI_WEB_BUILD,
+            # بناء الخادم الجاري من الصفحة عند توفره؛ الثابت المترجم بدلًا منه فقط.
+            "bl": session.get("build") or GEMINI_WEB_BUILD,
             "hl": "en",
             "_reqid": random.randint(10000, 99999),
             "rt": "c",
@@ -503,6 +511,7 @@ class GuestProtocols:
                 409,
             )
         cached_before = self.gemini_web_sessions.get(account["id"])
+        rebuilt = False
 
         def clear_context():
             for key in (*context_keys, "_gemini_session"):
@@ -587,30 +596,57 @@ class GuestProtocols:
                         account, cookies=cached_before["cookies"]
                     )
                 if refreshed is None:
-                    raise ProviderError(
-                        "تعذّر استمرار محادثة Gemini Web: "
-                        + exc.message
-                        + " لا توجد جلسة أصلية محفوظة لهذه المحادثة لاستئنافها.",
-                        getattr(exc, "status", 502),
-                    ) from None
-                retry_snapshot = TextSnapshot()
-                try:
-                    text = await stream_once(prompt, refreshed, retry_snapshot)
-                    session = refreshed
-                except ProviderError as retry_exc:
-                    if retry_snapshot.published != "":
-                        raise
-                    raise ProviderError(
-                        "تعذّر استمرار محادثة Gemini Web: "
-                        + retry_exc.message
-                        + " لم تُستبدل المحادثة؛ تحقق من صلاحية جلسة Gemini Web.",
-                        getattr(retry_exc, "status", 502),
-                    ) from None
+                    if self._gemini_transcript(state):
+                        rebuilt_out = await self._gemini_web_rebuild(
+                            account, prompt, state, settings, model_x, timeout
+                        )
+                        if rebuilt_out is not None:
+                            text, session = rebuilt_out
+                            rebuilt = True
+                    if not rebuilt:
+                        raise ProviderError(
+                            "تعذّر استمرار محادثة Gemini Web: "
+                            + exc.message
+                            + " لا توجد جلسة أصلية محفوظة لهذه المحادثة لاستئنافها.",
+                            getattr(exc, "status", 502),
+                        ) from None
+                else:
+                    retry_snapshot = TextSnapshot()
+                    try:
+                        text = await stream_once(prompt, refreshed, retry_snapshot)
+                        session = refreshed
+                    except ProviderError as retry_exc:
+                        if retry_snapshot.published != "":
+                            raise
+                        # الجلسة الأصلية ميتة نهائيًا لدى Google حتى بعد تدوير
+                        # التوكن بنفس الكوكيز: لا يمكن استئناف المحادثة نفسها.
+                        # مع وجود سجل الحوار تُعاد المحادثة بناؤها في محادثة
+                        # جديدة مع السياق كاملًا وتُوجّه المحادثة الأصلية إليها
+                        # عند الحفظ، فتستمر فعليًا بدل فشل واضح للعميل.
+                        if self._gemini_transcript(state):
+                            rebuilt_out = await self._gemini_web_rebuild(
+                                account, prompt, state, settings, model_x, timeout
+                            )
+                            if rebuilt_out is not None:
+                                text, session = rebuilt_out
+                                rebuilt = True
+                        if not rebuilt:
+                            raise ProviderError(
+                                "تعذّر استمرار محادثة Gemini Web: "
+                                + retry_exc.message
+                                + " الجلسة التي أنشأت المحادثة لم تعد صالحة لدى Google؛ ابدأ محادثة جديدة.",
+                                getattr(retry_exc, "status", 502),
+                            ) from None
         if not text.strip():
             raise ProviderError("أعاد Gemini Web إجابة فارغة؛ أعد المحاولة بعد لحظات.")
         # حماية الاستمرار: لا نقبل أن يحوّل Google المحادثة إلى محادثة أخرى
         # بصمت أثناء طلب الاستمرار؛ يجب أن يبقى معرّف المحادثة البعيدة ثابتًا.
-        if has_context and state.get("conversation_id") != expected_conversation:
+        # إعادة البناء بعد موت الجلسة هي الاستثناء الوحيد المقصود.
+        if (
+            has_context
+            and not rebuilt
+            and state.get("conversation_id") != expected_conversation
+        ):
             for key, value in original_context.items():
                 state[key] = value
             raise ProviderError(
@@ -618,13 +654,94 @@ class GuestProtocols:
                 502,
             )
         # احفظ الجلسة التي أنشأت/أكملت المحادثة (مع الكوكيز الدوّارة) لتستمر
-        # الدورات القادمة على الجلسة نفسها.
+        # الدورات القادمة على الجلسة نفسها، وسجل الحوار لإعادة البناء لاحقًا.
         state["_gemini_session"] = {
             "at": session["at"],
             "sid": session["sid"],
+            "build": session.get("build", ""),
             "cookies": session["cookies"],
         }
+        self._remember_turn(state, prompt, text)
         return text
+
+    def _remember_turn(self, state, prompt, answer):
+        """حفظ دورة الحوار الأخيرة لإعادة بناء السياق عند موت الجلسة."""
+        transcript = state.get("gemini_web_transcript")
+        if not isinstance(transcript, list):
+            transcript = []
+        transcript.append({"role": "user", "content": str(prompt)[-4000:]})
+        transcript.append({"role": "assistant", "content": str(answer)[-4000:]})
+        state["gemini_web_transcript"] = transcript[
+            -2 * GEMINI_WEB_TRANSCRIPT_TURNS :
+        ]
+
+    def _gemini_transcript(self, state):
+        transcript = state.get("gemini_web_transcript")
+        return transcript if isinstance(transcript, list) and transcript else None
+
+    def _gemini_rebuild_prompt(self, state, prompt):
+        """سياق إعادة البناء: آخر دورات الحوار المحفوظة + الرسالة الجديدة."""
+        transcript = self._gemini_transcript(state)
+        if not transcript:
+            return prompt
+        picked = []
+        total = 0
+        for entry in reversed(transcript):
+            content = str(entry.get("content", ""))
+            if picked and total + len(content) > GEMINI_WEB_TRANSCRIPT_CHARS:
+                break
+            picked.append(entry)
+            total += len(content)
+        dialogue = "\n\n".join(
+            (
+                ("USER:\n" + str(e.get("content", "")))
+                if e.get("role") == "user"
+                else ("ASSISTANT:\n" + str(e.get("content", "")))
+            )
+            for e in reversed(picked)
+        )
+        return (
+            "CONTINUE THE PRIOR CONVERSATION. The previous chat session expired, "
+            "so the prior dialogue is replayed below. Respond only to the LATEST "
+            "USER MESSAGE at the end, continuing naturally as if the conversation "
+            "never broke. Do not summarize and do not comment on the replay.\n\n"
+            "PRIOR DIALOGUE:\n"
+            + dialogue
+            + "\n\nLATEST USER MESSAGE:\n"
+            + prompt
+        )
+
+    async def _gemini_web_rebuild(
+        self, account, prompt, state, settings, model_x, timeout
+    ):
+        """إعادة بناء محادثة ماتت جلسة إنشائها نهائيًا لدى Google في محادثة
+        جديدة مع سجل الحوار المحفوظ. تعيد (النص، الجلسة) عند النجاح أو None
+        عند الفشل. لا تُستدعى بعد بث أي نص للعميل، ولا تبدأ بدون سجل حوار."""
+        if not self._gemini_transcript(state):
+            return None
+        try:
+            rebuilt_from = state.get("conversation_id")
+            for key in ("conversation_id", "response_id", "choice_id", "_gemini_session"):
+                state.pop(key, None)
+            state["rebuilt_from"] = rebuilt_from
+            rebuild_prompt = self._gemini_rebuild_prompt(state, prompt)
+            session = await self.gemini_web_session(account, refresh=True)
+            snapshot = TextSnapshot()
+            text = await self._gemini_web_stream_once(
+                account,
+                rebuild_prompt,
+                state,
+                settings,
+                model_x,
+                session,
+                snapshot,
+                timeout,
+            )
+            if not text.strip():
+                raise ProviderError("أعاد Gemini Web إجابة فارغة؛ أعد المحاولة بعد لحظات.")
+            return text, session
+        except ProviderError:
+            return None
 
     # ------------------------------------------------------------ DeepAI
     async def deepai_send(self, account, prompt, state, settings):

@@ -341,6 +341,96 @@ async def test_gemini_web_continuation_1097_refreshes_bound_session_same_convers
 
 
 @pytest.mark.asyncio
+async def test_gemini_web_rebuilds_context_after_session_death():
+    """عند موت جلسة الإنشاء نهائيًا (1097 حتى بعد تدوير التوكن بنفس الكوكيز)
+    تُعاد المحادثة بناؤها في محادثة جديدة مع سجل الحوار المحفوظ فتستمر
+    فعليًا، ويُعلَّم معرف المحادثة الأصلية لإعادة توجيه الربط عند الحفظ."""
+    contexts = []
+    prompts = []
+    page_cookies = []
+    stream_count = {"n": 0}
+    error_stream = (
+        ")]}'\n\n"
+        + json.dumps(
+            [
+                [
+                    "wrb.fr",
+                    None,
+                    None,
+                    None,
+                    None,
+                    [
+                        13,
+                        None,
+                        [
+                            [
+                                "type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",
+                                [1097, None],
+                            ]
+                        ],
+                    ],
+                ]
+            ]
+        )
+        + "\n"
+    )
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            page_cookies.append(request.headers.get("Cookie", ""))
+            return httpx.Response(
+                200,
+                text=GEMINI_PAGE,
+                headers={"Set-Cookie": "NID=nid-new; Path=/"},
+            )
+        if request.url.path.endswith("StreamGenerate"):
+            stream_count["n"] += 1
+            data = json.loads(json.loads(form(request)["f.req"])[1])
+            contexts.append(data[2][0])
+            prompts.append(data[0][0])
+            # المحاولتان الأوليان بسياق المحادثة الميتة تفشلان دائمًا؛
+            # إعادة البناء في المحادثة الجديدة تنجح.
+            if stream_count["n"] <= 2:
+                return httpx.Response(200, text=error_stream)
+            return httpx.Response(200, text=GEMINI_STREAM)
+        return httpx.Response(404, text="unmocked")
+
+    p = Providers(transport=httpx.MockTransport(capture))
+    p.guest.gemini_web_sessions.clear()
+    state = {
+        "conversation_id": "conv-dead-1",
+        "response_id": "resp-dead-1",
+        "choice_id": "choice-dead-1",
+        "gemini_web_transcript": [
+            {"role": "user", "content": "ما هي عاصمة اليابان؟"},
+            {"role": "assistant", "content": "طوكيو"},
+        ],
+        "_gemini_session": {
+            "at": "dead-token-123456789",
+            "sid": "857-12345",
+            "cookies": {"NID": "nid-dead"},
+            "build": "",
+        },
+    }
+    text = await p.send(acct("gemini-web"), "تابع الحديث", state, {})
+    assert text == "مرحبا من Gemini Web"
+    # محاولتا المتابعة بسياق المحادثة الميتة ثم محاولة إعادة البناء.
+    assert contexts == ["conv-dead-1", "conv-dead-1", None]
+    assert "CONTINUE THE PRIOR CONVERSATION" in prompts[2]
+    assert "طوكيو" in prompts[2]
+    assert "تابع الحديث" in prompts[2]
+    # صفحة تجديد الجلسة المرتبطة جُلبت بكوكيزها الأصلية.
+    assert page_cookies[0] == "NID=nid-dead"
+    # الحالة الجاهزة للدورة القادمة على المحادثة البديلة مع علم إعادة البناء.
+    assert state["rebuilt_from"] == "conv-dead-1"
+    assert state["conversation_id"] == "conv-web-1"
+    assert state["_gemini_session"]["cookies"] == {"NID": "nid-new"}
+    # سجل الحوار استوعب الدورة الجديدة (الرسالة الأصلية لا غلاف إعادة البناء).
+    assert state["gemini_web_transcript"][-2]["content"] == "تابع الحديث"
+    assert state["gemini_web_transcript"][-1]["content"] == "مرحبا من Gemini Web"
+
+
+@pytest.mark.asyncio
 async def test_gemini_web_continuation_without_session_does_not_replace_conversation():
     """إذا تعذّر استئناف المحادثة الأصلية لا نرسل رسالة في محادثة جديدة
     صامتًا؛ نُبقي المعرّفات الأصلية ونُبلغ بالخطأ."""
